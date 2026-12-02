@@ -14,3 +14,4 @@ jobs:
     job_file: release-control.yaml
     environment:
       SEMVER_TAGS_RELEASE_JOB: tag
+      VCSSTAR_GIT_TOKEN: "${secret:catalystcommunity/semver-tags/release:git}"

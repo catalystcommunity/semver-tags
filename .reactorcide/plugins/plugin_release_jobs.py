@@ -19,6 +19,7 @@ import re
 import shlex
 import subprocess
 import tarfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -47,7 +48,9 @@ PLATFORMS = (
 # release keeps it next to the platform archives.
 LEGACY_ASSET_NAME = "semver-tags.tar.gz"
 LEGACY_PLATFORM = ("linux", "amd64")
-SECRET_ENVIRONMENT_NAMES = ("GITHUB_PAT",)
+VCSSTAR_URL = "https://vcsstar.catalystsquad.com/catalystcommunity/semver-tags.git"
+GITHUB_URL = "https://github.com/catalystcommunity/semver-tags.git"
+SECRET_ENVIRONMENT_NAMES = ("GITHUB_PAT", "VCSSTAR_GIT_TOKEN")
 BUILD_DIR = Path("/tmp/semver-tags-release")
 # The Go linker writes the release version into this variable. cmd/version.go
 # reads it, and `semver-tags --version` prints it as `semver-tags X.Y.Z`.
@@ -314,52 +317,36 @@ def _build_semver_tags(code_dir: Path) -> Path:
 
 def _git_push_environment(code_dir: Path) -> Dict[str, str]:
     """Build an environment that lets Git authenticate without exposing a token."""
-    repository = _release_repository()
-    result = _run(
-        ["git", "remote", "get-url", "origin"],
-        cwd=code_dir,
-        capture_output=True,
-    )
-    remote = urllib.parse.urlsplit(result.stdout.strip())
-    remote_repository = remote.path.strip("/")
-    if remote_repository.endswith(".git"):
-        remote_repository = remote_repository[:-4]
-    if (
-        remote.scheme != "https"
-        or remote.hostname != "github.com"
-        or remote.username is not None
-        or remote_repository.lower() != repository.lower()
-    ):
-        raise RuntimeError("The origin remote must be the configured GitHub repository")
-
-    askpass = BUILD_DIR / "git-askpass.py"
-    askpass.parent.mkdir(parents=True, exist_ok=True)
-    askpass.write_text(
-        """#!/usr/bin/env python3
-import os
-import sys
-
-prompt = sys.argv[1].lower() if len(sys.argv) > 1 else ""
-name = (
-    "SEMVER_TAGS_GIT_USERNAME"
-    if "username" in prompt
-    else "SEMVER_TAGS_GIT_PASSWORD"
-)
-sys.stdout.write(os.environ[name] + "\\n")
-""",
-        encoding="utf-8",
-    )
-    askpass.chmod(0o700)
+    for flags in ([], ["--push"]):
+        result = _run(
+            ["git", "remote", "get-url", *flags, "--all", "origin"],
+            cwd=code_dir, capture_output=True,
+        )
+        if result.stdout.splitlines() != [VCSSTAR_URL]:
+            raise RuntimeError("The release requires the semver-tags VCSStar origin")
+    if _required_environment("REACTORCIDE_CI_SOURCE_URL") != VCSSTAR_URL:
+        raise RuntimeError("The trusted CI checkout must use semver-tags on VCSStar")
+    sha = _source_sha(code_dir)
+    main = _run(["git", "ls-remote", "--refs", "origin", "refs/heads/main"],
+                cwd=code_dir, capture_output=True)
+    if sha != _required_environment("REACTORCIDE_SHA") or main.stdout.split() != [sha, "refs/heads/main"]:
+        raise RuntimeError("The release checkout must match the evaluated VCSStar main commit")
 
     environment = _go_environment()
-    environment.pop("GIT_CONFIG_GLOBAL", None)
-    environment["GIT_CONFIG_COUNT"] = "1"
-    environment["GIT_CONFIG_KEY_0"] = "credential.helper"
-    environment["GIT_CONFIG_VALUE_0"] = ""
-    environment["GIT_ASKPASS"] = str(askpass)
+    environment["VCSSTAR_GIT_TOKEN"] = _required_environment("VCSSTAR_GIT_TOKEN")
+    scoped = f"credential.{VCSSTAR_URL}"
+    settings = [
+        ("credential.helper", ""),
+        ("credential.useHttpPath", "true"),
+        (f"{scoped}.helper",
+         """!f() { if test "$1" = get; then printf 'username=git\\npassword=%s\\n' "$VCSSTAR_GIT_TOKEN"; fi; }; f"""),
+        ("http.followRedirects", "false"),
+    ]
+    environment["GIT_CONFIG_COUNT"] = str(len(settings))
+    for index, (key, value) in enumerate(settings):
+        environment[f"GIT_CONFIG_KEY_{index}"] = key
+        environment[f"GIT_CONFIG_VALUE_{index}"] = value
     environment["GIT_TERMINAL_PROMPT"] = "0"
-    environment["SEMVER_TAGS_GIT_USERNAME"] = "x-access-token"
-    environment["SEMVER_TAGS_GIT_PASSWORD"] = _required_environment("GITHUB_PAT")
     return environment
 
 
@@ -374,7 +361,7 @@ def _release_metadata(
     if push:
         # The job checked out a commit, not a branch, so push only the tags
         environment = _git_push_environment(code_dir)
-        command += ["--branch", ""]
+        command += ["--branch", "", "--atomic"]
     else:
         environment = _go_environment()
         command.append("--dry_run")
@@ -445,6 +432,7 @@ def tag_release(code_dir: Path) -> None:
         log_stdout("No release is required for this source commit")
         return
 
+    _wait_for_github_ref(code_dir, "refs/heads/main", source_sha)
     release = _find_draft_release(repository, source_sha)
     if release:
         if release.get("tag_name") != metadata["tag"]:
@@ -612,6 +600,20 @@ def _expected_asset_names(tag: str) -> set[str]:
     return names
 
 
+def _wait_for_github_ref(code_dir: Path, ref: str, sha: str) -> None:
+    deadline = time.monotonic() + 600
+    while True:
+        result = _run(["git", "ls-remote", "--refs", GITHUB_URL, ref],
+                      cwd=code_dir, capture_output=True)
+        if result.stdout.split() == [sha, ref]:
+            return
+        if ref.startswith("refs/tags/") and result.stdout.strip():
+            raise RuntimeError(f"GitHub {ref} points at another commit")
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"GitHub has not mirrored {ref} at {sha}")
+        time.sleep(10)
+
+
 def publish_release(code_dir: Path) -> None:
     """Publish the draft after every platform archive is uploaded."""
     repository = _release_repository()
@@ -633,6 +635,7 @@ def publish_release(code_dir: Path) -> None:
             "The draft release is missing required assets: " + ", ".join(missing_names)
         )
 
+    _wait_for_github_ref(code_dir, f"refs/tags/{release['tag_name']}", _source_sha(code_dir))
     published = _github_request(
         "PATCH",
         f"/repos/{encoded_repository}/releases/{release_id}",
